@@ -2500,7 +2500,7 @@ class _MainNavigatorState extends State<MainNavigator>
           mapbox.MapWidget(
             key: ValueKey('mapbox_${_mapboxAccessToken.hashCode}'),
             styleUri: mapbox.MapboxStyles.STANDARD,
-            cameraOptions: mapbox.CameraOptions(
+            viewport: mapbox.CameraViewportState(
               center: mapbox.Point(
                 coordinates: mapbox.Position(
                   fallbackCenter.longitude,
