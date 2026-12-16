@@ -1,0 +1,8 @@
+{
+  "name": "iX xDrive50 Flutter UI",
+  "description": "Exact Flutter/Dart implementation and interactive mobile preview for the iX xDrive50 connected vehicle dashboard with custom 5-button unit controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
