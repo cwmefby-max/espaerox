@@ -113,6 +113,14 @@ class _MainNavigatorState extends State<MainNavigator>
 
   mapbox.MapboxMap? _mapboxMap;
   mapbox.PointAnnotationManager? _mapboxPointManager;
+  bool _navArrowSourceReady = false;
+  bool _navArrowSyncInFlight = false;
+  bool _navArrowSyncPending = false;
+  bool _cameraUpdateInFlight = false;
+  latlong.LatLng? _pendingCameraTarget;
+  double? _pendingCameraBearing;
+  int _pendingCameraDurationMs = 120;
+  DateTime? _lastCompassMapUpdateAt;
   String _mapboxAccessToken = const String.fromEnvironment(
     'MAPBOX_PUBLIC_TOKEN',
     defaultValue: '',
@@ -120,7 +128,7 @@ class _MainNavigatorState extends State<MainNavigator>
   bool _isMapFollowing = true;
   bool _isSearchExpanded = false;
   Uint8List? _destPinBytes;
-  static const double _mapDefaultZoom = 20.0;
+  static const double _mapDefaultZoom = 19.5;
   static const double _mapDefaultPitch = 66.0;
   static const String _navArrowSourceId = 'nav-arrow-3d-source';
   static const String _navArrowLayerId = 'nav-arrow-3d-layer';
@@ -279,12 +287,21 @@ class _MainNavigatorState extends State<MainNavigator>
       final heading = event.heading;
       if (!mounted || heading == null || !heading.isFinite) return;
       final normalized = (heading + 360.0) % 360.0;
-      setState(() {
-        _sensorHeadingDeg = normalized;
-        if (_smoothedSpeedKmh < 1.5) {
-          _currentHeadingDeg = normalized;
+      _sensorHeadingDeg = normalized;
+      if (_smoothedSpeedKmh < 1.5) {
+        final diff = ((normalized - _currentHeadingDeg + 540.0) % 360.0) - 180.0;
+        _currentHeadingDeg =
+            (_currentHeadingDeg + diff * 0.28 + 360.0) % 360.0;
+      }
+
+      if (_selectedNavIndex == 1 && _mapboxMap != null) {
+        final now = DateTime.now();
+        if (_lastCompassMapUpdateAt == null ||
+            now.difference(_lastCompassMapUpdateAt!).inMilliseconds >= 100) {
+          _lastCompassMapUpdateAt = now;
+          unawaited(_syncNavArrow3D());
         }
-      });
+      }
     });
   }
 
@@ -357,7 +374,11 @@ class _MainNavigatorState extends State<MainNavigator>
           : _smoothedSpeedKmh.round().clamp(0, 120);
       double nextHeading = _currentHeadingDeg;
       if (_sensorHeadingDeg != null) {
-        nextHeading = _sensorHeadingDeg!;
+        final diff =
+            ((_sensorHeadingDeg! - _currentHeadingDeg + 540.0) % 360.0) -
+            180.0;
+        nextHeading =
+            (_currentHeadingDeg + diff * 0.35 + 360.0) % 360.0;
       } else if (position.heading.isFinite &&
           position.heading > 0 &&
           rawSpeedKmh >= 1.5) {
@@ -398,18 +419,16 @@ class _MainNavigatorState extends State<MainNavigator>
           _followMapCameraTo(
             newPosition,
             bearing: nextHeading,
-            durationMs: 120,
+            durationMs: 80,
           ),
         );
+        unawaited(_syncNavArrow3D());
       }
 
       if (isRouteActive) {
         _updateLiveRouteProgress(newPosition, nextSpeedKmh);
       }
 
-      if (_mqttService != null) {
-        unawaited(_syncMapboxAnnotations(_mqttService!));
-      }
 
       final bool shouldReverseViaOsm =
           _lastNominatimReverseAt == null ||
@@ -496,7 +515,7 @@ class _MainNavigatorState extends State<MainNavigator>
     _positionStream = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 0,
+        distanceFilter: 2,
       ),
     ).listen(handlePositionUpdate);
   }
@@ -508,8 +527,14 @@ class _MainNavigatorState extends State<MainNavigator>
   }) async {
     final map = _mapboxMap;
     if (map == null) return;
+    if (_cameraUpdateInFlight) {
+      _pendingCameraTarget = target;
+      _pendingCameraBearing = bearing;
+      _pendingCameraDurationMs = durationMs;
+      return;
+    }
+    _cameraUpdateInFlight = true;
     try {
-      await _syncNavArrow3D();
       await map.easeTo(
         mapbox.CameraOptions(
           center: mapbox.Point(
@@ -529,6 +554,22 @@ class _MainNavigatorState extends State<MainNavigator>
       );
     } catch (_) {
       // Ignore camera animation errors if map widget is disposing
+    } finally {
+      _cameraUpdateInFlight = false;
+      if (_pendingCameraTarget != null) {
+        final pendingTarget = _pendingCameraTarget!;
+        final pendingBearing = _pendingCameraBearing;
+        final pendingDuration = _pendingCameraDurationMs;
+        _pendingCameraTarget = null;
+        _pendingCameraBearing = null;
+        unawaited(
+          _followMapCameraTo(
+            pendingTarget,
+            bearing: pendingBearing,
+            durationMs: pendingDuration,
+          ),
+        );
+      }
     }
   }
 
@@ -2383,17 +2424,23 @@ class _MainNavigatorState extends State<MainNavigator>
 
   Future<void> _syncNavArrow3D() async {
     final map = _mapboxMap;
-    if (map == null) return;
+    if (map == null || _selectedNavIndex != 1) return;
+    if (_navArrowSyncInFlight) {
+      _navArrowSyncPending = true;
+      return;
+    }
+    _navArrowSyncInFlight = true;
     final position = _currentPosition ?? _defaultEspTestPosition;
 
     try {
-      if (!await map.style.styleSourceExists(_navArrowSourceId)) {
+      if (!_navArrowSourceReady) {
         await map.style.addSource(
           mapbox.GeoJsonSource(
             id: _navArrowSourceId,
             data: _buildNavArrowGeoJson(position, _currentHeadingDeg),
           ),
         );
+        _navArrowSourceReady = true;
       } else {
         await map.style.setStyleSourceProperty(
           _navArrowSourceId,
@@ -2419,6 +2466,12 @@ class _MainNavigatorState extends State<MainNavigator>
       }
     } catch (_) {
       // Ignore style setup races while Mapbox is loading.
+    } finally {
+      _navArrowSyncInFlight = false;
+      if (_navArrowSyncPending) {
+        _navArrowSyncPending = false;
+        unawaited(_syncNavArrow3D());
+      }
     }
   }
 
@@ -2488,14 +2541,6 @@ class _MainNavigatorState extends State<MainNavigator>
   Future<void> _syncMapboxAnnotations(MQTTService mqttService) async {
     final map = _mapboxMap;
     if (map == null) return;
-
-    // Sinkronkan satu panah navigasi 3D dengan posisi dan heading GPS.
-    try {
-      await map.location.updateSettings(
-        mapbox.LocationComponentSettings(enabled: false),
-      );
-    } catch (_) {}
-    await _syncNavArrow3D();
 
     // Slot-aware GeoJSON route layer under Mapbox Standard 3D lighting
     final List<List<double>> coords =
@@ -2658,6 +2703,9 @@ class _MainNavigatorState extends State<MainNavigator>
             ),
             onMapCreated: (mapboxMap) async {
               _mapboxMap = mapboxMap;
+              _navArrowSourceReady = false;
+              _navArrowSyncInFlight = false;
+              _navArrowSyncPending = false;
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing) {
@@ -2665,6 +2713,7 @@ class _MainNavigatorState extends State<MainNavigator>
               }
             },
             onStyleLoadedListener: (_) async {
+              _navArrowSourceReady = false;
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing && _selectedNavIndex == 1) {
