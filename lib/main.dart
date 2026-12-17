@@ -1,3 +1,5 @@
+// ignore_for_file: deprecated_member_use
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -7,6 +9,7 @@ import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_compass/flutter_compass.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -99,11 +102,16 @@ class _MainNavigatorState extends State<MainNavigator>
   static const String _mapboxStorageKey = 'mapbox_public_token';
   static const FlutterSecureStorage _secureStorage = FlutterSecureStorage();
   String _currentAddress = 'Mencari lokasi...';
-  String _currentCity = 'Mencari lokasi...';
   String _currentDistrict = '-';
   StreamSubscription<Position>? _positionStream;
+  StreamSubscription<CompassEvent>? _compassStream;
+  StreamSubscription<dynamic>? _mapGestureSubscription;
   latlong.LatLng? _currentPosition;
   double _currentHeadingDeg = 0.0;
+  double? _sensorHeadingDeg;
+  double _smoothedSpeedKmh = 0.0;
+  latlong.LatLng? _lastSpeedSamplePosition;
+  DateTime? _lastSpeedSampleAt;
 
   mapbox.MapboxMap? _mapboxMap;
   mapbox.PointAnnotationManager? _mapboxPointManager;
@@ -136,6 +144,7 @@ class _MainNavigatorState extends State<MainNavigator>
   bool _routeRequestInFlight = false;
   String? _lastRouteRequestKey;
   DateTime? _lastRouteRequestAt;
+  latlong.LatLng? _lastRouteProgressPosition;
   DateTime? _lastNominatimReverseAt;
   latlong.LatLng? _lastNominatimReversePos;
 
@@ -244,6 +253,7 @@ class _MainNavigatorState extends State<MainNavigator>
       if (!_isWebDebugPreview) {
         unawaited(_prepareMqtt(mqttService));
       }
+      _initializeCompassStream();
       _initializeLocationStream();
     });
 
@@ -264,6 +274,20 @@ class _MainNavigatorState extends State<MainNavigator>
     } catch (error) {
       debugPrint('MQTT configuration initialization failed: $error');
     }
+  }
+
+  void _initializeCompassStream() {
+    _compassStream = FlutterCompass.events?.listen((event) {
+      final heading = event.heading;
+      if (!mounted || heading == null || !heading.isFinite) return;
+      final normalized = (heading + 360.0) % 360.0;
+      setState(() {
+        _sensorHeadingDeg = normalized;
+        if (_smoothedSpeedKmh < 1.5) {
+          _currentHeadingDeg = normalized;
+        }
+      });
+    });
   }
 
   Future<void> _initializeLocationStream() async {
@@ -307,11 +331,36 @@ class _MainNavigatorState extends State<MainNavigator>
       final double rawSpeedKmh = position.speed.isFinite && position.speed >= 0
           ? position.speed * 3.6
           : 0.0;
-      final int nextSpeedKmh = rawSpeedKmh < 1.5
+      double measuredSpeedKmh = rawSpeedKmh;
+      final now = position.timestamp;
+      if (_lastSpeedSamplePosition != null && _lastSpeedSampleAt != null) {
+        final elapsed =
+            now.difference(_lastSpeedSampleAt!).inMilliseconds / 1000.0;
+        if (elapsed > 0.05 && elapsed < 3.0) {
+          final distance = Geolocator.distanceBetween(
+            _lastSpeedSamplePosition!.latitude,
+            _lastSpeedSamplePosition!.longitude,
+            newPosition.latitude,
+            newPosition.longitude,
+          );
+          final derived = distance / elapsed * 3.6;
+          measuredSpeedKmh = derived.isFinite
+              ? math.min(120.0, (rawSpeedKmh * 0.65) + (derived * 0.35))
+              : rawSpeedKmh;
+        }
+      }
+      _smoothedSpeedKmh =
+          (_smoothedSpeedKmh * 0.62) + (measuredSpeedKmh * 0.38);
+      _lastSpeedSamplePosition = newPosition;
+      _lastSpeedSampleAt = now;
+
+      final int nextSpeedKmh = _smoothedSpeedKmh < 1.5
           ? 0
-          : rawSpeedKmh.round().clamp(0, 120);
+          : _smoothedSpeedKmh.round().clamp(0, 120);
       double nextHeading = _currentHeadingDeg;
-      if (position.heading.isFinite &&
+      if (_sensorHeadingDeg != null) {
+        nextHeading = _sensorHeadingDeg!;
+      } else if (position.heading.isFinite &&
           position.heading > 0 &&
           rawSpeedKmh >= 1.5) {
         nextHeading = position.heading;
@@ -351,7 +400,7 @@ class _MainNavigatorState extends State<MainNavigator>
           _followMapCameraTo(
             newPosition,
             bearing: nextHeading,
-            durationMs: 180,
+            durationMs: 120,
           ),
         );
       }
@@ -386,7 +435,6 @@ class _MainNavigatorState extends State<MainNavigator>
         if (osmLocation != null && mounted) {
           setState(() {
             _currentAddress = osmLocation.full;
-            _currentCity = osmLocation.city;
             _currentDistrict = osmLocation.district;
           });
           return;
@@ -413,13 +461,11 @@ class _MainNavigatorState extends State<MainNavigator>
               ? placemark.administrativeArea!.trim()
               : 'Lokasi terdeteksi';
           setState(() {
-            _currentCity = city;
             _currentDistrict = district;
             _currentAddress = [city, if (district != '-') district].join(', ');
           });
         } else if (mounted) {
           setState(() {
-            _currentCity = 'Lokasi tidak ditemukan';
             _currentDistrict = '-';
             _currentAddress = 'Lokasi tidak ditemukan';
           });
@@ -427,7 +473,6 @@ class _MainNavigatorState extends State<MainNavigator>
       } catch (_) {
         if (mounted && _currentAddress == 'Mencari lokasi...') {
           setState(() {
-            _currentCity = 'Gagal mendapatkan lokasi';
             _currentDistrict = '-';
             _currentAddress = 'Gagal mendapatkan lokasi';
           });
@@ -577,10 +622,15 @@ class _MainNavigatorState extends State<MainNavigator>
             final cityLower = resolvedCity.toLowerCase();
             for (final part in displayParts) {
               final lower = part.toLowerCase();
-              if (lower == cityLower || lower == state || lower == country)
+              if (lower == cityLower || lower == state || lower == country) {
                 continue;
-              if (postcode != null && part == postcode) continue;
-              if (RegExp(r'^\d{5}$').hasMatch(part)) continue;
+              }
+              if (postcode != null && part == postcode) {
+                continue;
+              }
+              if (RegExp(r'^\d{5}$').hasMatch(part)) {
+                continue;
+              }
               district = part;
               break;
             }
@@ -731,6 +781,38 @@ class _MainNavigatorState extends State<MainNavigator>
   void _updateLiveRouteProgress(latlong.LatLng position, int speedKmh) {
     if (!mounted || _osmRoutePoints.length < 2) return;
 
+    if (_lastRouteProgressPosition != null && _routeSteps.isNotEmpty) {
+      final moved = Geolocator.distanceBetween(
+        _lastRouteProgressPosition!.latitude,
+        _lastRouteProgressPosition!.longitude,
+        position.latitude,
+        position.longitude,
+      );
+      if (moved > 0.2 && moved < 250.0) {
+        final first = _routeSteps.first;
+        var remaining = math.max(0.0, first.distanceMeters - moved).toDouble();
+        var steps = List<_NavManeuverStep>.from(_routeSteps);
+        while (remaining <= 0.0 && steps.length > 1) {
+          steps.removeAt(0);
+          remaining = steps.first.distanceMeters;
+        }
+        if (remaining <= 0.0 && steps.length == 1) {
+          remaining = 0.0;
+        }
+        if (steps.isNotEmpty) {
+          final active = steps.first;
+          steps[0] = _NavManeuverStep(
+            instruction: active.instruction,
+            maneuverType: active.maneuverType,
+            modifier: active.modifier,
+            distanceMeters: remaining,
+          );
+        }
+        _routeSteps = steps;
+      }
+    }
+    _lastRouteProgressPosition = position;
+
     double traveledMeters = 0.0;
     double totalMeters = 0.0;
     double closestDistance = double.infinity;
@@ -793,6 +875,7 @@ class _MainNavigatorState extends State<MainNavigator>
         isRouteActive = false;
         _osmRoutePoints = [];
         _routeSteps = const [];
+        _lastRouteProgressPosition = null;
         _routeRemainingMeters = 0.0;
         _routeRemainingSeconds = 0.0;
         _lastRouteRequestKey = null;
@@ -916,6 +999,7 @@ class _MainNavigatorState extends State<MainNavigator>
                 _routeRemainingMeters = distMeters;
                 _routeRemainingSeconds = durationSec;
                 _routeSteps = parsedSteps;
+                _lastRouteProgressPosition = start;
               });
               if (_mqttService != null) {
                 unawaited(_syncMapboxAnnotations(_mqttService!));
@@ -946,6 +1030,7 @@ class _MainNavigatorState extends State<MainNavigator>
               distanceMeters: straightMeters,
             ),
           ];
+          _lastRouteProgressPosition = start;
         });
       }
     } finally {
@@ -1182,6 +1267,8 @@ class _MainNavigatorState extends State<MainNavigator>
     _slideShimmerController.dispose();
     _hudPulseController.dispose();
     _positionStream?.cancel();
+    _compassStream?.cancel();
+    _mapGestureSubscription?.cancel();
     _osmSearchController.dispose();
     super.dispose();
   }
@@ -2277,9 +2364,9 @@ class _MainNavigatorState extends State<MainNavigator>
 
     final ring = [
       toLngLat(0, 3.8),
-      toLngLat(2.35, -2.5),
+      toLngLat(1.55, -2.5),
       toLngLat(0, -1.1),
-      toLngLat(-2.35, -2.5),
+      toLngLat(-1.55, -2.5),
       toLngLat(0, 3.8),
     ];
 
@@ -2304,29 +2391,29 @@ class _MainNavigatorState extends State<MainNavigator>
     final position = _currentPosition ?? _defaultEspTestPosition;
 
     try {
-      if (!await map.style.styleSourceExists(_navArrowSourceId)) {
-        await map.style.addSource(
+      if (!await map.styleSourceExists(_navArrowSourceId)) {
+        await map.addSource(
           mapbox.GeoJsonSource(
             id: _navArrowSourceId,
             data: _buildNavArrowGeoJson(position, _currentHeadingDeg),
           ),
         );
       } else {
-        await map.style.setStyleSourceProperty(
+        await map.setStyleSourceProperty(
           _navArrowSourceId,
           'data',
           _buildNavArrowGeoJson(position, _currentHeadingDeg),
         );
       }
 
-      if (!await map.style.styleLayerExists(_navArrowLayerId)) {
-        await map.style.addLayer(
+      if (!await map.styleLayerExists(_navArrowLayerId)) {
+        await map.addLayer(
           mapbox.FillExtrusionLayer(
             id: _navArrowLayerId,
             sourceId: _navArrowSourceId,
             slot: 'top',
             fillExtrusionBase: 0.15,
-            fillExtrusionHeight: 3.0,
+            fillExtrusionHeight: 2.2,
             fillExtrusionColor: 0xFF60A5FA,
             fillExtrusionOpacity: 0.98,
             fillExtrusionEmissiveStrength: 1.0,
@@ -2345,44 +2432,26 @@ class _MainNavigatorState extends State<MainNavigator>
 
     // 1. Mapbox Standard 3D Monochrome Night configuration (zero blue cast)
     try {
-      await map.style.setStyleImportConfigProperty(
-        'basemap',
-        'theme',
-        'monochrome',
-      );
-      await map.style.setStyleImportConfigProperty(
-        'basemap',
-        'lightPreset',
-        'night',
-      );
-      await map.style.setStyleImportConfigProperty(
+      await map.setStyleImportConfigProperty('basemap', 'theme', 'monochrome');
+      await map.setStyleImportConfigProperty('basemap', 'lightPreset', 'night');
+      await map.setStyleImportConfigProperty(
         'basemap',
         'show3dBuildings',
         true,
       );
-      await map.style.setStyleImportConfigProperty(
+      await map.setStyleImportConfigProperty(
         'basemap',
         'showPointOfInterestLabels',
         true,
       );
-      await map.style.setStyleImportConfigProperty(
-        'basemap',
-        'showRoadLabels',
-        true,
-      );
+      await map.setStyleImportConfigProperty('basemap', 'showRoadLabels', true);
     } catch (_) {
       // Ignore if style import isn't ready
     }
 
     // 2. Built-in Mapbox Compass & ScaleBar Ornaments
     try {
-      await map.compass.updateSettings(
-        mapbox.CompassSettings(
-          enabled: true,
-          marginTop: 148.0,
-          marginRight: 12.0,
-        ),
-      );
+      await map.compass.updateSettings(mapbox.CompassSettings(enabled: false));
       await map.scaleBar.updateSettings(
         mapbox.ScaleBarSettings(enabled: false),
       );
@@ -2390,8 +2459,8 @@ class _MainNavigatorState extends State<MainNavigator>
       await map.attribution.updateSettings(
         mapbox.AttributionSettings(
           enabled: true,
-          marginTop: 148.0,
-          marginRight: 12.0,
+          marginBottom: 154.0,
+          marginLeft: 12.0,
           clickable: false,
         ),
       );
@@ -2432,20 +2501,20 @@ class _MainNavigatorState extends State<MainNavigator>
     });
 
     try {
-      final bool hasSource = await map.style.styleSourceExists('nav-route');
+      final bool hasSource = await map.styleSourceExists('nav-route');
       if (!hasSource) {
-        await map.style.addSource(
+        await map.addSource(
           mapbox.GeoJsonSource(id: 'nav-route', data: routeGeoJson),
         );
       } else {
-        final existing = await map.style.getSource('nav-route');
+        final existing = await map.getSource('nav-route');
         if (existing is mapbox.GeoJsonSource) {
           await existing.updateGeoJSON(routeGeoJson);
         }
       }
 
-      if (!await map.style.styleLayerExists('nav-route-glow')) {
-        await map.style.addStyleLayer(
+      if (!await map.styleLayerExists('nav-route-glow')) {
+        await map.addStyleLayer(
           jsonEncode({
             'id': 'nav-route-glow',
             'type': 'line',
@@ -2463,8 +2532,8 @@ class _MainNavigatorState extends State<MainNavigator>
           null,
         );
       }
-      if (!await map.style.styleLayerExists('nav-route-core')) {
-        await map.style.addStyleLayer(
+      if (!await map.styleLayerExists('nav-route-core')) {
+        await map.addStyleLayer(
           jsonEncode({
             'id': 'nav-route-core',
             'type': 'line',
@@ -2509,6 +2578,24 @@ class _MainNavigatorState extends State<MainNavigator>
   String _formatRouteDist(double meters) {
     if (meters < 1000) return '${meters.round()} m';
     return '${(meters / 1000).toStringAsFixed(1)} km';
+  }
+
+  String _formatManeuverInstruction(_NavManeuverStep step) {
+    final distance = _formatRouteDist(step.distanceMeters);
+    if (step.modifier.contains('left')) return '$distance belok kiri';
+    if (step.modifier.contains('right')) return '$distance belok kanan';
+    if (step.maneuverType.contains('roundabout') ||
+        step.maneuverType.contains('rotary')) {
+      return '$distance bundaran';
+    }
+    if (step.maneuverType == 'arrive') return '$distance tiba di tujuan';
+    if (step.modifier.contains('slight') && step.modifier.contains('left')) {
+      return '$distance sedikit ke kiri';
+    }
+    if (step.modifier.contains('slight') && step.modifier.contains('right')) {
+      return '$distance sedikit ke kanan';
+    }
+    return '$distance terus lurus';
   }
 
   String _formatEtaClock(double seconds) {
@@ -2563,22 +2650,24 @@ class _MainNavigatorState extends State<MainNavigator>
             ),
             onMapCreated: (mapboxMap) async {
               _mapboxMap = mapboxMap;
+              await _mapGestureSubscription?.cancel();
+              _mapGestureSubscription = mapboxMap.gestures.pan.gestureEvents
+                  .listen((_) {
+                    if (_isMapFollowing && mounted) {
+                      setState(() => _isMapFollowing = false);
+                    }
+                  });
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing) {
-                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 180));
+                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 120));
               }
             },
             onStyleLoadedListener: (_) async {
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing && _selectedNavIndex == 1) {
-                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 180));
-              }
-            },
-            onScrollListener: (_) {
-              if (_isMapFollowing && mounted) {
-                setState(() => _isMapFollowing = false);
+                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 120));
               }
             },
           )
@@ -2685,7 +2774,9 @@ class _MainNavigatorState extends State<MainNavigator>
                                   ),
                                 ),
                                 Text(
-                                  primaryStep.instruction,
+                                  isRouteActive
+                                      ? _formatManeuverInstruction(primaryStep)
+                                      : primaryStep.instruction,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
@@ -2853,7 +2944,7 @@ class _MainNavigatorState extends State<MainNavigator>
                               final origin = _currentPosition ?? fallbackCenter;
                               unawaited(_fetchOsmRoute(origin, target));
                               unawaited(
-                                _followMapCameraTo(origin, durationMs: 180),
+                                _followMapCameraTo(origin, durationMs: 700),
                               );
                             }
                           },
@@ -2922,12 +3013,15 @@ class _MainNavigatorState extends State<MainNavigator>
                 () {
                   setState(() => _isMapFollowing = true);
                   final target = _currentPosition ?? espPosition;
-                  unawaited(_followMapCameraTo(target, durationMs: 180));
+                  unawaited(_followMapCameraTo(target, durationMs: 700));
                 },
               ),
               const SizedBox(height: 8),
               _buildMapActionBtn(Icons.explore_rounded, isCompassActive, () {
-                setState(() => isCompassActive = true);
+                setState(() {
+                  isCompassActive = true;
+                  _isMapFollowing = false;
+                });
                 if (_mapboxMap != null) {
                   unawaited(
                     _mapboxMap!.flyTo(
@@ -3232,7 +3326,7 @@ class _MainNavigatorState extends State<MainNavigator>
                 setState(() => _selectedNavIndex = 1);
                 if (_isMapFollowing) {
                   final target = _currentPosition ?? _defaultEspTestPosition;
-                  unawaited(_followMapCameraTo(target, durationMs: 180));
+                  unawaited(_followMapCameraTo(target, durationMs: 700));
                 }
               },
               painter: _NavMapIconPainter(
@@ -4012,7 +4106,7 @@ class _SpeedometerHeroGauge extends StatelessWidget {
       builder: (context, constraints) {
         final double w = constraints.maxWidth;
         final double h = constraints.maxHeight;
-        final double radius = math.min(w * 0.43, h * 0.49);
+        final double radius = math.min(w * 0.38, h * 0.45);
         final double numberSize = (radius * 1.52).clamp(140.0, 245.0);
         final Offset center = Offset(w / 2, h * 0.52);
         final double numberTop = (h * 0.48) - numberSize * 0.34;
@@ -4050,7 +4144,7 @@ class _SpeedometerHeroGauge extends StatelessWidget {
             Positioned(
               left: 0,
               right: 0,
-              top: math.max(8.0, numberTop - 2.0),
+              top: math.max(4.0, numberTop - 14.0),
               child: Center(
                 child: Text(
                   'KM/H',

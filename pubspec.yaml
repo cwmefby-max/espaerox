@@ -42,6 +42,7 @@ dependencies:
   vibration: ^3.1.8
   geolocator: ^14.0.2
   geocoding: ^4.0.0
+  flutter_compass: ^0.8.1
   mapbox_maps_flutter: ">=2.3.0 <4.0.0"
   latlong2: ^0.9.1
   google_fonts: ^6.2.1
