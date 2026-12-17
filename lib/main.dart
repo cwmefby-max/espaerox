@@ -1,5 +1,3 @@
-// ignore_for_file: deprecated_member_use
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -102,10 +100,10 @@ class _MainNavigatorState extends State<MainNavigator>
   static const String _mapboxStorageKey = 'mapbox_public_token';
   static const FlutterSecureStorage _secureStorage = FlutterSecureStorage();
   String _currentAddress = 'Mencari lokasi...';
+  String _currentCity = 'Mencari lokasi...';
   String _currentDistrict = '-';
   StreamSubscription<Position>? _positionStream;
   StreamSubscription<CompassEvent>? _compassStream;
-  StreamSubscription<dynamic>? _mapGestureSubscription;
   latlong.LatLng? _currentPosition;
   double _currentHeadingDeg = 0.0;
   double? _sensorHeadingDeg;
@@ -435,6 +433,7 @@ class _MainNavigatorState extends State<MainNavigator>
         if (osmLocation != null && mounted) {
           setState(() {
             _currentAddress = osmLocation.full;
+            _currentCity = osmLocation.city;
             _currentDistrict = osmLocation.district;
           });
           return;
@@ -461,11 +460,13 @@ class _MainNavigatorState extends State<MainNavigator>
               ? placemark.administrativeArea!.trim()
               : 'Lokasi terdeteksi';
           setState(() {
+            _currentCity = city;
             _currentDistrict = district;
             _currentAddress = [city, if (district != '-') district].join(', ');
           });
         } else if (mounted) {
           setState(() {
+            _currentCity = 'Lokasi tidak ditemukan';
             _currentDistrict = '-';
             _currentAddress = 'Lokasi tidak ditemukan';
           });
@@ -473,6 +474,7 @@ class _MainNavigatorState extends State<MainNavigator>
       } catch (_) {
         if (mounted && _currentAddress == 'Mencari lokasi...') {
           setState(() {
+            _currentCity = 'Gagal mendapatkan lokasi';
             _currentDistrict = '-';
             _currentAddress = 'Gagal mendapatkan lokasi';
           });
@@ -622,15 +624,10 @@ class _MainNavigatorState extends State<MainNavigator>
             final cityLower = resolvedCity.toLowerCase();
             for (final part in displayParts) {
               final lower = part.toLowerCase();
-              if (lower == cityLower || lower == state || lower == country) {
+              if (lower == cityLower || lower == state || lower == country)
                 continue;
-              }
-              if (postcode != null && part == postcode) {
-                continue;
-              }
-              if (RegExp(r'^\d{5}$').hasMatch(part)) {
-                continue;
-              }
+              if (postcode != null && part == postcode) continue;
+              if (RegExp(r'^\d{5}$').hasMatch(part)) continue;
               district = part;
               break;
             }
@@ -1268,7 +1265,6 @@ class _MainNavigatorState extends State<MainNavigator>
     _hudPulseController.dispose();
     _positionStream?.cancel();
     _compassStream?.cancel();
-    _mapGestureSubscription?.cancel();
     _osmSearchController.dispose();
     super.dispose();
   }
@@ -2391,23 +2387,23 @@ class _MainNavigatorState extends State<MainNavigator>
     final position = _currentPosition ?? _defaultEspTestPosition;
 
     try {
-      if (!await map.styleSourceExists(_navArrowSourceId)) {
-        await map.addSource(
+      if (!await map.style.styleSourceExists(_navArrowSourceId)) {
+        await map.style.addSource(
           mapbox.GeoJsonSource(
             id: _navArrowSourceId,
             data: _buildNavArrowGeoJson(position, _currentHeadingDeg),
           ),
         );
       } else {
-        await map.setStyleSourceProperty(
+        await map.style.setStyleSourceProperty(
           _navArrowSourceId,
           'data',
           _buildNavArrowGeoJson(position, _currentHeadingDeg),
         );
       }
 
-      if (!await map.styleLayerExists(_navArrowLayerId)) {
-        await map.addLayer(
+      if (!await map.style.styleLayerExists(_navArrowLayerId)) {
+        await map.style.addLayer(
           mapbox.FillExtrusionLayer(
             id: _navArrowLayerId,
             sourceId: _navArrowSourceId,
@@ -2432,19 +2428,31 @@ class _MainNavigatorState extends State<MainNavigator>
 
     // 1. Mapbox Standard 3D Monochrome Night configuration (zero blue cast)
     try {
-      await map.setStyleImportConfigProperty('basemap', 'theme', 'monochrome');
-      await map.setStyleImportConfigProperty('basemap', 'lightPreset', 'night');
-      await map.setStyleImportConfigProperty(
+      await map.style.setStyleImportConfigProperty(
+        'basemap',
+        'theme',
+        'monochrome',
+      );
+      await map.style.setStyleImportConfigProperty(
+        'basemap',
+        'lightPreset',
+        'night',
+      );
+      await map.style.setStyleImportConfigProperty(
         'basemap',
         'show3dBuildings',
         true,
       );
-      await map.setStyleImportConfigProperty(
+      await map.style.setStyleImportConfigProperty(
         'basemap',
         'showPointOfInterestLabels',
         true,
       );
-      await map.setStyleImportConfigProperty('basemap', 'showRoadLabels', true);
+      await map.style.setStyleImportConfigProperty(
+        'basemap',
+        'showRoadLabels',
+        true,
+      );
     } catch (_) {
       // Ignore if style import isn't ready
     }
@@ -2501,20 +2509,20 @@ class _MainNavigatorState extends State<MainNavigator>
     });
 
     try {
-      final bool hasSource = await map.styleSourceExists('nav-route');
+      final bool hasSource = await map.style.styleSourceExists('nav-route');
       if (!hasSource) {
-        await map.addSource(
+        await map.style.addSource(
           mapbox.GeoJsonSource(id: 'nav-route', data: routeGeoJson),
         );
       } else {
-        final existing = await map.getSource('nav-route');
+        final existing = await map.style.getSource('nav-route');
         if (existing is mapbox.GeoJsonSource) {
           await existing.updateGeoJSON(routeGeoJson);
         }
       }
 
-      if (!await map.styleLayerExists('nav-route-glow')) {
-        await map.addStyleLayer(
+      if (!await map.style.styleLayerExists('nav-route-glow')) {
+        await map.style.addStyleLayer(
           jsonEncode({
             'id': 'nav-route-glow',
             'type': 'line',
@@ -2532,8 +2540,8 @@ class _MainNavigatorState extends State<MainNavigator>
           null,
         );
       }
-      if (!await map.styleLayerExists('nav-route-core')) {
-        await map.addStyleLayer(
+      if (!await map.style.styleLayerExists('nav-route-core')) {
+        await map.style.addStyleLayer(
           jsonEncode({
             'id': 'nav-route-core',
             'type': 'line',
@@ -2650,13 +2658,6 @@ class _MainNavigatorState extends State<MainNavigator>
             ),
             onMapCreated: (mapboxMap) async {
               _mapboxMap = mapboxMap;
-              await _mapGestureSubscription?.cancel();
-              _mapGestureSubscription = mapboxMap.gestures.pan.gestureEvents
-                  .listen((_) {
-                    if (_isMapFollowing && mounted) {
-                      setState(() => _isMapFollowing = false);
-                    }
-                  });
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing) {
@@ -2668,6 +2669,11 @@ class _MainNavigatorState extends State<MainNavigator>
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing && _selectedNavIndex == 1) {
                 unawaited(_followMapCameraTo(fallbackCenter, durationMs: 120));
+              }
+            },
+            onScrollListener: (_) {
+              if (_isMapFollowing && mounted) {
+                setState(() => _isMapFollowing = false);
               }
             },
           )
