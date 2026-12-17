@@ -1,0 +1,5 @@
+{
+  "terminal.integrated.env.linux": {
+    "PATH": "/opt/flutter/bin:${env:PATH}"
+  }
+}

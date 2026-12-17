@@ -58,8 +58,9 @@ class GemparaApp extends StatelessWidget {
         useMaterial3: true,
         fontFamily: GoogleFonts.plusJakartaSans().fontFamily,
         textTheme: GoogleFonts.plusJakartaSansTextTheme(baseDark.textTheme),
-        primaryTextTheme:
-            GoogleFonts.plusJakartaSansTextTheme(baseDark.primaryTextTheme),
+        primaryTextTheme: GoogleFonts.plusJakartaSansTextTheme(
+          baseDark.primaryTextTheme,
+        ),
         colorScheme: const ColorScheme.dark(
           surface: Color(0xFF252729),
           primary: Colors.white,
@@ -108,17 +109,20 @@ class _MainNavigatorState extends State<MainNavigator>
   mapbox.PointAnnotationManager? _mapboxPointManager;
   String _mapboxAccessToken = const String.fromEnvironment(
     'MAPBOX_PUBLIC_TOKEN',
-    defaultValue:
-        '',
+    defaultValue: '',
   );
   bool _isMapFollowing = true;
   bool _isSearchExpanded = false;
-  String _vehicleMarkerMode = 'tesla'; // 'tesla' (Mapbox built-in arrow) | 'motor' | 'mobil'
-  final Map<String, Uint8List> _markerImageCache = {};
   Uint8List? _destPinBytes;
+  static const double _mapDefaultZoom = 20.0;
+  static const double _mapDefaultPitch = 66.0;
+  static const String _navArrowSourceId = 'nav-arrow-3d-source';
+  static const String _navArrowLayerId = 'nav-arrow-3d-layer';
 
-  static const latlong.LatLng _defaultEspTestPosition =
-      latlong.LatLng(-6.742284, 111.0397185);
+  static const latlong.LatLng _defaultEspTestPosition = latlong.LatLng(
+    -6.742284,
+    111.0397185,
+  );
   final TextEditingController _osmSearchController = TextEditingController();
   bool _isSearchingOsm = false;
   bool _isLoadingOsmRoute = false;
@@ -129,6 +133,9 @@ class _MainNavigatorState extends State<MainNavigator>
   double _routeRemainingMeters = 0.0;
   double _routeRemainingSeconds = 0.0;
   List<_NavManeuverStep> _routeSteps = const [];
+  bool _routeRequestInFlight = false;
+  String? _lastRouteRequestKey;
+  DateTime? _lastRouteRequestAt;
   DateTime? _lastNominatimReverseAt;
   latlong.LatLng? _lastNominatimReversePos;
 
@@ -186,39 +193,43 @@ class _MainNavigatorState extends State<MainNavigator>
       duration: const Duration(milliseconds: 2200),
     )..repeat();
 
-    _powerSelfCheckController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 4000),
-    )..addStatusListener((status) {
-        if (status == AnimationStatus.completed && mounted) {
-          setState(() => _isPowerSelfCheck = false);
-        }
-      });
-
-    _bikeSnapController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 240),
-    )..addListener(() {
-        if (!mounted || _isDraggingBike || _isStarterRiding) return;
-        final double eased =
-            Curves.easeOutCubic.transform(_bikeSnapController.value);
-        setState(() {
-          _bikeDragOffsetX = _snapStartOffsetX * (1.0 - eased);
+    _powerSelfCheckController =
+        AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 4000),
+        )..addStatusListener((status) {
+          if (status == AnimationStatus.completed && mounted) {
+            setState(() => _isPowerSelfCheck = false);
+          }
         });
-      });
 
-    _starterSlideController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2400),
-    )..addStatusListener((status) {
-        if (status == AnimationStatus.completed && mounted) {
+    _bikeSnapController =
+        AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 240),
+        )..addListener(() {
+          if (!mounted || _isDraggingBike || _isStarterRiding) return;
+          final double eased = Curves.easeOutCubic.transform(
+            _bikeSnapController.value,
+          );
           setState(() {
-            _isStarterRiding = false;
-            _bikeDragOffsetX = 0.0;
-            _starterExitFromX = 0.0;
+            _bikeDragOffsetX = _snapStartOffsetX * (1.0 - eased);
           });
-        }
-      });
+        });
+
+    _starterSlideController =
+        AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 2400),
+        )..addStatusListener((status) {
+          if (status == AnimationStatus.completed && mounted) {
+            setState(() {
+              _isStarterRiding = false;
+              _bikeDragOffsetX = 0.0;
+              _starterExitFromX = 0.0;
+            });
+          }
+        });
 
     _vehicleInfoTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       if (mounted) {
@@ -293,14 +304,16 @@ class _MainNavigatorState extends State<MainNavigator>
       _lastTripSamplePosition = newPosition;
 
       final latlong.LatLng? prevPos = _currentPosition;
-      final double rawSpeedKmh =
-          position.speed.isFinite && position.speed >= 0
-              ? position.speed * 3.6
-              : 0.0;
-      final int nextSpeedKmh =
-          rawSpeedKmh < 1.5 ? 0 : rawSpeedKmh.round().clamp(0, 120);
+      final double rawSpeedKmh = position.speed.isFinite && position.speed >= 0
+          ? position.speed * 3.6
+          : 0.0;
+      final int nextSpeedKmh = rawSpeedKmh < 1.5
+          ? 0
+          : rawSpeedKmh.round().clamp(0, 120);
       double nextHeading = _currentHeadingDeg;
-      if (position.heading.isFinite && position.heading > 0 && rawSpeedKmh >= 1.5) {
+      if (position.heading.isFinite &&
+          position.heading > 0 &&
+          rawSpeedKmh >= 1.5) {
         nextHeading = position.heading;
       } else if (prevPos != null) {
         final double movedMeters = Geolocator.distanceBetween(
@@ -338,20 +351,21 @@ class _MainNavigatorState extends State<MainNavigator>
           _followMapCameraTo(
             newPosition,
             bearing: nextHeading,
-            durationMs: 450,
+            durationMs: 180,
           ),
         );
+      }
+
+      if (isRouteActive) {
+        _updateLiveRouteProgress(newPosition, nextSpeedKmh);
       }
 
       if (_mqttService != null) {
         unawaited(_syncMapboxAnnotations(_mqttService!));
       }
 
-      if (isRouteActive && _osmDestination != null) {
-        unawaited(_fetchOsmRoute(newPosition, _osmDestination!));
-      }
-
-      final bool shouldReverseViaOsm = _lastNominatimReverseAt == null ||
+      final bool shouldReverseViaOsm =
+          _lastNominatimReverseAt == null ||
           DateTime.now().difference(_lastNominatimReverseAt!).inSeconds >= 15 ||
           (_lastNominatimReversePos != null &&
               Geolocator.distanceBetween(
@@ -389,15 +403,15 @@ class _MainNavigatorState extends State<MainNavigator>
           final district = (placemark.subLocality ?? '').trim().isNotEmpty
               ? placemark.subLocality!.trim()
               : (placemark.locality ?? '').trim().isNotEmpty
-                  ? placemark.locality!.trim()
-                  : '-';
+              ? placemark.locality!.trim()
+              : '-';
           final city = (placemark.subAdministrativeArea ?? '').trim().isNotEmpty
               ? placemark.subAdministrativeArea!.trim()
               : (placemark.locality ?? '').trim().isNotEmpty
-                  ? placemark.locality!.trim()
-                  : (placemark.administrativeArea ?? '').trim().isNotEmpty
-                      ? placemark.administrativeArea!.trim()
-                      : 'Lokasi terdeteksi';
+              ? placemark.locality!.trim()
+              : (placemark.administrativeArea ?? '').trim().isNotEmpty
+              ? placemark.administrativeArea!.trim()
+              : 'Lokasi terdeteksi';
           setState(() {
             _currentCity = city;
             _currentDistrict = district;
@@ -448,13 +462,14 @@ class _MainNavigatorState extends State<MainNavigator>
     final map = _mapboxMap;
     if (map == null) return;
     try {
+      await _syncNavArrow3D();
       await map.easeTo(
         mapbox.CameraOptions(
           center: mapbox.Point(
             coordinates: mapbox.Position(target.longitude, target.latitude),
           ),
-          zoom: 20.0,
-          pitch: 66.0,
+          zoom: _mapDefaultZoom,
+          pitch: _mapDefaultPitch,
           bearing: bearing ?? _currentHeadingDeg,
           padding: mapbox.MbxEdgeInsets(
             top: 130.0,
@@ -470,10 +485,8 @@ class _MainNavigatorState extends State<MainNavigator>
     }
   }
 
-  Future<({String city, String district, String full})?> _fetchOsmReverseGeocode(
-    double lat,
-    double lon,
-  ) async {
+  Future<({String city, String district, String full})?>
+  _fetchOsmReverseGeocode(double lat, double lon) async {
     final client = HttpClient();
     try {
       final uri = Uri.https('nominatim.openstreetmap.org', '/reverse', {
@@ -484,13 +497,16 @@ class _MainNavigatorState extends State<MainNavigator>
         'addressdetails': '1',
         'accept-language': 'id',
       });
-      final request = await client.getUrl(uri).timeout(
-            const Duration(seconds: 6),
-          );
-      request.headers.set('User-Agent', 'MefbySmartLock/1.0 (com.example.myapp)');
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 6));
+      request.headers.set(
+        'User-Agent',
+        'MefbySmartLock/1.0 (com.example.myapp)',
+      );
       final response = await request.close().timeout(
-            const Duration(seconds: 6),
-          );
+        const Duration(seconds: 6),
+      );
       if (response.statusCode != 200) return null;
       final body = await response.transform(utf8.decoder).join();
       final decoded = jsonDecode(body);
@@ -499,10 +515,10 @@ class _MainNavigatorState extends State<MainNavigator>
         final displayName = decoded['display_name'];
         final displayParts = displayName is String
             ? displayName
-                .split(',')
-                .map((s) => s.trim())
-                .where((s) => s.isNotEmpty)
-                .toList()
+                  .split(',')
+                  .map((s) => s.trim())
+                  .where((s) => s.isNotEmpty)
+                  .toList()
             : <String>[];
 
         if (address is Map<String, dynamic>) {
@@ -538,24 +554,31 @@ class _MainNavigatorState extends State<MainNavigator>
             'locality',
             'road',
           ]);
-          if (district.isEmpty && address['county'] != null && address['town'] is String) {
+          if (district.isEmpty &&
+              address['county'] != null &&
+              address['town'] is String) {
             district = (address['town'] as String).trim();
           }
 
           final resolvedCity = city.isNotEmpty
               ? city
               : (displayParts.length > 1
-                  ? displayParts[1]
-                  : (displayParts.isNotEmpty ? displayParts[0] : 'Lokasi Terdeteksi'));
+                    ? displayParts[1]
+                    : (displayParts.isNotEmpty
+                          ? displayParts[0]
+                          : 'Lokasi Terdeteksi'));
 
           if (district.isEmpty && displayParts.isNotEmpty) {
             final state = (address['state'] as String?)?.trim().toLowerCase();
-            final country = (address['country'] as String?)?.trim().toLowerCase();
+            final country = (address['country'] as String?)
+                ?.trim()
+                .toLowerCase();
             final postcode = (address['postcode'] as String?)?.trim();
             final cityLower = resolvedCity.toLowerCase();
             for (final part in displayParts) {
               final lower = part.toLowerCase();
-              if (lower == cityLower || lower == state || lower == country) continue;
+              if (lower == cityLower || lower == state || lower == country)
+                continue;
               if (postcode != null && part == postcode) continue;
               if (RegExp(r'^\d{5}$').hasMatch(part)) continue;
               district = part;
@@ -566,16 +589,21 @@ class _MainNavigatorState extends State<MainNavigator>
           final resolvedDistrict = district.isNotEmpty
               ? district
               : (resolvedCity != 'Lokasi Terdeteksi'
-                  ? 'Kec. $resolvedCity'
-                  : 'Randukuning');
-          final full = resolvedDistrict.toLowerCase() == resolvedCity.toLowerCase()
+                    ? 'Kec. $resolvedCity'
+                    : 'Randukuning');
+          final full =
+              resolvedDistrict.toLowerCase() == resolvedCity.toLowerCase()
               ? resolvedCity
               : '$resolvedDistrict, $resolvedCity';
           return (city: resolvedCity, district: resolvedDistrict, full: full);
         }
         if (displayParts.isNotEmpty) {
-          final city = displayParts.length > 1 ? displayParts[1] : displayParts[0];
-          final district = displayParts.length > 1 ? displayParts[0] : 'Kec. $city';
+          final city = displayParts.length > 1
+              ? displayParts[1]
+              : displayParts[0];
+          final district = displayParts.length > 1
+              ? displayParts[0]
+              : 'Kec. $city';
           return (
             city: city,
             district: district,
@@ -593,7 +621,8 @@ class _MainNavigatorState extends State<MainNavigator>
 
   Future<void> _loadMapboxToken() async {
     try {
-      final stored = (await _secureStorage.read(key: _mapboxStorageKey))?.trim() ?? '';
+      final stored =
+          (await _secureStorage.read(key: _mapboxStorageKey))?.trim() ?? '';
       final resolved = stored.isNotEmpty ? stored : _mapboxAccessToken.trim();
       if (resolved.isNotEmpty) {
         mapbox.MapboxOptions.setAccessToken(resolved);
@@ -631,12 +660,16 @@ class _MainNavigatorState extends State<MainNavigator>
             'proximity': '${center.longitude},${center.latitude}',
           },
         );
-        final req = await client.getUrl(uri).timeout(const Duration(seconds: 8));
+        final req = await client
+            .getUrl(uri)
+            .timeout(const Duration(seconds: 8));
         final res = await req.close().timeout(const Duration(seconds: 8));
         if (res.statusCode == 200) {
           final body = await res.transform(utf8.decoder).join();
           final decoded = jsonDecode(body);
-          if (decoded is Map<String, dynamic> && decoded['features'] is List && mounted) {
+          if (decoded is Map<String, dynamic> &&
+              decoded['features'] is List &&
+              mounted) {
             final results = <Map<String, dynamic>>[];
             for (final item in decoded['features'] as List) {
               if (item is Map && item['center'] is List) {
@@ -662,13 +695,16 @@ class _MainNavigatorState extends State<MainNavigator>
         'limit': '5',
         'accept-language': 'id',
       });
-      final request = await client.getUrl(uri).timeout(
-            const Duration(seconds: 8),
-          );
-      request.headers.set('User-Agent', 'MefbySmartLock/1.0 (com.example.myapp)');
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 8));
+      request.headers.set(
+        'User-Agent',
+        'MefbySmartLock/1.0 (com.example.myapp)',
+      );
       final response = await request.close().timeout(
-            const Duration(seconds: 8),
-          );
+        const Duration(seconds: 8),
+      );
       if (response.statusCode == 200) {
         final body = await response.transform(utf8.decoder).join();
         final decoded = jsonDecode(body);
@@ -692,10 +728,94 @@ class _MainNavigatorState extends State<MainNavigator>
     }
   }
 
-  Future<void> _fetchOsmRoute(
-    latlong.LatLng start,
-    latlong.LatLng end,
-  ) async {
+  void _updateLiveRouteProgress(latlong.LatLng position, int speedKmh) {
+    if (!mounted || _osmRoutePoints.length < 2) return;
+
+    double traveledMeters = 0.0;
+    double totalMeters = 0.0;
+    double closestDistance = double.infinity;
+    double closestTraveled = 0.0;
+
+    for (var i = 0; i < _osmRoutePoints.length - 1; i++) {
+      final a = _osmRoutePoints[i];
+      final b = _osmRoutePoints[i + 1];
+      final segmentMeters = Geolocator.distanceBetween(
+        a.latitude,
+        a.longitude,
+        b.latitude,
+        b.longitude,
+      );
+
+      final latScale = math.cos(position.latitude * math.pi / 180.0);
+      final ax = a.longitude * latScale;
+      final ay = a.latitude;
+      final bx = b.longitude * latScale;
+      final by = b.latitude;
+      final px = position.longitude * latScale;
+      final py = position.latitude;
+      final dx = bx - ax;
+      final dy = by - ay;
+      final lengthSquared = dx * dx + dy * dy;
+      var t = 0.0;
+      if (lengthSquared > 0) {
+        t = ((px - ax) * dx + (py - ay) * dy) / lengthSquared;
+        t = t.clamp(0.0, 1.0).toDouble();
+      }
+      final projected = latlong.LatLng(ay + dy * t, (ax + dx * t) / latScale);
+      final distance = Geolocator.distanceBetween(
+        position.latitude,
+        position.longitude,
+        projected.latitude,
+        projected.longitude,
+      );
+
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        closestTraveled = traveledMeters + segmentMeters * t;
+      }
+      traveledMeters += segmentMeters;
+      totalMeters += segmentMeters;
+    }
+
+    final remainingMeters = math
+        .max(0.0, totalMeters - closestTraveled)
+        .toDouble();
+    final speedMetersPerSecond = speedKmh > 3 ? speedKmh / 3.6 : 8.0;
+
+    setState(() {
+      _routeRemainingMeters = remainingMeters;
+      _routeRemainingSeconds =
+          remainingMeters / math.max(speedMetersPerSecond, 1.0);
+    });
+
+    if (remainingMeters < 20.0) {
+      setState(() {
+        isRouteActive = false;
+        _osmRoutePoints = [];
+        _routeSteps = const [];
+        _routeRemainingMeters = 0.0;
+        _routeRemainingSeconds = 0.0;
+        _lastRouteRequestKey = null;
+        _lastRouteRequestAt = null;
+      });
+    }
+  }
+
+  Future<void> _fetchOsmRoute(latlong.LatLng start, latlong.LatLng end) async {
+    final requestKey =
+        '${start.latitude.toStringAsFixed(5)},${start.longitude.toStringAsFixed(5)}>'
+        '${end.latitude.toStringAsFixed(5)},${end.longitude.toStringAsFixed(5)}';
+    final now = DateTime.now();
+    if (_routeRequestInFlight ||
+        (_lastRouteRequestKey == requestKey &&
+            _lastRouteRequestAt != null &&
+            now.difference(_lastRouteRequestAt!).inSeconds < 30)) {
+      return;
+    }
+
+    _routeRequestInFlight = true;
+    _lastRouteRequestKey = requestKey;
+    _lastRouteRequestAt = now;
     if (mounted) {
       setState(() => _isLoadingOsmRoute = true);
     }
@@ -718,19 +838,18 @@ class _MainNavigatorState extends State<MainNavigator>
           : Uri.https(
               'router.project-osrm.org',
               '/route/v1/driving/${start.longitude},${start.latitude};${end.longitude},${end.latitude}',
-              {
-                'overview': 'full',
-                'geometries': 'geojson',
-                'steps': 'true',
-              },
+              {'overview': 'full', 'geometries': 'geojson', 'steps': 'true'},
             );
-      final request = await client.getUrl(uri).timeout(
-            const Duration(seconds: 8),
-          );
-      request.headers.set('User-Agent', 'MefbySmartLock/1.0 (com.example.myapp)');
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 8));
+      request.headers.set(
+        'User-Agent',
+        'MefbySmartLock/1.0 (com.example.myapp)',
+      );
       final response = await request.close().timeout(
-            const Duration(seconds: 8),
-          );
+        const Duration(seconds: 8),
+      );
       if (response.statusCode == 200) {
         final body = await response.transform(utf8.decoder).join();
         final decoded = jsonDecode(body);
@@ -753,15 +872,18 @@ class _MainNavigatorState extends State<MainNavigator>
                 for (final raw in rawSteps) {
                   if (raw is Map) {
                     final maneuver = raw['maneuver'];
-                    final String instruction = (maneuver is Map
+                    final String instruction =
+                        (maneuver is Map
                             ? maneuver['instruction']?.toString()
                             : null) ??
                         'Ikuti rute menuju tujuan';
-                    final String mType = (maneuver is Map
+                    final String mType =
+                        (maneuver is Map
                             ? maneuver['type']?.toString()
                             : null) ??
                         'continue';
-                    final String mMod = (maneuver is Map
+                    final String mMod =
+                        (maneuver is Map
                             ? maneuver['modifier']?.toString()
                             : null) ??
                         'straight';
@@ -817,7 +939,8 @@ class _MainNavigatorState extends State<MainNavigator>
           _routeRemainingSeconds = math.max(60.0, straightMeters / 8.0);
           _routeSteps = [
             _NavManeuverStep(
-              instruction: 'Arahkan kendaraan menuju ${_osmDestinationName ?? "tujuan"}',
+              instruction:
+                  'Arahkan kendaraan menuju ${_osmDestinationName ?? "tujuan"}',
               maneuverType: 'continue',
               modifier: 'straight',
               distanceMeters: straightMeters,
@@ -826,6 +949,7 @@ class _MainNavigatorState extends State<MainNavigator>
         });
       }
     } finally {
+      _routeRequestInFlight = false;
       client.close(force: true);
       if (mounted) {
         setState(() => _isLoadingOsmRoute = false);
@@ -847,10 +971,10 @@ class _MainNavigatorState extends State<MainNavigator>
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {
-      isRelayOn =
-          _isWebDebugPreview ? false : prefs.getBool('isRelayOn') ?? false;
-      isLocked =
-          _isWebDebugPreview ? true : prefs.getBool('isLocked') ?? true;
+      isRelayOn = _isWebDebugPreview
+          ? false
+          : prefs.getBool('isRelayOn') ?? false;
+      isLocked = _isWebDebugPreview ? true : prefs.getBool('isLocked') ?? true;
       _localDailyTripKm = prefs.getDouble(_todayTripPrefKey()) ?? 0.0;
     });
   }
@@ -938,9 +1062,7 @@ class _MainNavigatorState extends State<MainNavigator>
       if (!mounted || isRelayOn) break;
       setState(() => _isCallBlinkOn = false);
       // Pause briefly after 2nd blink before returning from CALL MODE
-      await Future.delayed(
-        Duration(milliseconds: i == 1 ? 750 : 100),
-      );
+      await Future.delayed(Duration(milliseconds: i == 1 ? 750 : 100));
     }
 
     if (!mounted) return;
@@ -1102,7 +1224,8 @@ class _MainNavigatorState extends State<MainNavigator>
               final double fuelPadV = (h * 0.020).clamp(12.0, 16.0);
               final double controlBarHeight = (h * 0.092).clamp(58.0, 66.0);
               final double featureCardHeight = (h * 0.195).clamp(112.0, 148.0);
-              final double reservedLowerHeight = 20.0 +
+              final double reservedLowerHeight =
+                  20.0 +
                   gap +
                   (fuelPadV * 2 + 44.0) +
                   gap +
@@ -1110,8 +1233,10 @@ class _MainNavigatorState extends State<MainNavigator>
                   gap +
                   featureCardHeight +
                   bottomPad;
-              final double heroHeight =
-                  (h - reservedLowerHeight).clamp(245.0, 440.0);
+              final double heroHeight = (h - reservedLowerHeight).clamp(
+                245.0,
+                440.0,
+              );
 
               return SingleChildScrollView(
                 physics: const ClampingScrollPhysics(),
@@ -1179,9 +1304,7 @@ class _MainNavigatorState extends State<MainNavigator>
         right: 16,
         bottom: 10,
       ),
-      decoration: const BoxDecoration(
-        color: Color(0xFF1B1D20),
-      ),
+      decoration: const BoxDecoration(color: Color(0xFF1B1D20)),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
@@ -1299,14 +1422,18 @@ class _MainNavigatorState extends State<MainNavigator>
     );
     final double bikeWidth = (viewportWidth * 1.04).clamp(320.0, 480.0);
     final double bikeHeight = (heroHeight * 0.78).clamp(192.0, 310.0);
-    final bool canSwipeToStart = isRelayOn &&
+    final bool canSwipeToStart =
+        isRelayOn &&
         (!isDeviceOffline || _isWebDebugPreview) &&
         !_isStarterRiding &&
         !_isPowerSelfCheck;
-    final double dragTriggerThreshold =
-        (viewportWidth * 0.30).clamp(95.0, 140.0);
+    final double dragTriggerThreshold = (viewportWidth * 0.30).clamp(
+      95.0,
+      140.0,
+    );
 
-    final bool canToggleSpeedometerHero = isRelayOn &&
+    final bool canToggleSpeedometerHero =
+        isRelayOn &&
         (!isDeviceOffline || _isWebDebugPreview) &&
         !isAlarmAnimating &&
         !_isCallAnimating &&
@@ -1330,11 +1457,7 @@ class _MainNavigatorState extends State<MainNavigator>
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [
-            Color(0xFF1B1D20),
-            Color(0xFF191B1E),
-            Color(0xFF161719),
-          ],
+          colors: [Color(0xFF1B1D20), Color(0xFF191B1E), Color(0xFF161719)],
           stops: [0.0, 0.55, 1.0],
         ),
       ),
@@ -1349,7 +1472,8 @@ class _MainNavigatorState extends State<MainNavigator>
                 animation: _powerSelfCheckController,
                 builder: (context, _) {
                   final bool isScrambling = _isPowerSelfCheck && isRelayOn;
-                  final bool isSelfCheckSpeed = isScrambling &&
+                  final bool isSelfCheckSpeed =
+                      isScrambling &&
                       !isAlarmAnimating &&
                       !_isCallAnimating &&
                       !_isStarterRiding &&
@@ -1362,8 +1486,8 @@ class _MainNavigatorState extends State<MainNavigator>
                       isSelfCheckSpeed || isUserSpeedometerMode;
                   final double scrambleProgress = isScrambling
                       ? _powerSelfCheckController.value
-                          .clamp(0.0, 1.0)
-                          .toDouble()
+                            .clamp(0.0, 1.0)
+                            .toDouble()
                       : 0.0;
                   final double sweepProgress = scrambleProgress <= 0.5
                       ? scrambleProgress * 2.0
@@ -1396,12 +1520,8 @@ class _MainNavigatorState extends State<MainNavigator>
                   final Color heroColor = isAlarmOn || _isCallBlinkOn
                       ? const Color(0xFFFF7675)
                       : isScrambling
-                          ? Color.lerp(
-                              Colors.grey,
-                              Colors.white,
-                              scrambleProgress,
-                            )!
-                          : Colors.white;
+                      ? Color.lerp(Colors.grey, Colors.white, scrambleProgress)!
+                      : Colors.white;
 
                   if (isSpeedDisplay) {
                     return _SpeedometerHeroGauge(
@@ -1481,8 +1601,9 @@ class _MainNavigatorState extends State<MainNavigator>
                       }
                     }
                   : null,
-              onHorizontalDragCancel:
-                  canSwipeToStart ? _snapBikeBackToRest : null,
+              onHorizontalDragCancel: canSwipeToStart
+                  ? _snapBikeBackToRest
+                  : null,
               child: AnimatedBuilder(
                 animation: _starterSlideController,
                 builder: (context, child) {
@@ -1493,16 +1614,20 @@ class _MainNavigatorState extends State<MainNavigator>
                     final double t = _starterSlideController.value;
                     final double offscreenX = viewportWidth * 1.18;
                     if (t < 0.20) {
-                      final double p =
-                          Curves.easeInCubic.transform((t / 0.20).clamp(0.0, 1.0));
-                      dx = _starterExitFromX + (offscreenX - _starterExitFromX) * p;
+                      final double p = Curves.easeInCubic.transform(
+                        (t / 0.20).clamp(0.0, 1.0),
+                      );
+                      dx =
+                          _starterExitFromX +
+                          (offscreenX - _starterExitFromX) * p;
                       opacity = 1.0;
                     } else if (t < 0.23) {
                       dx = -offscreenX;
                       opacity = 0.0;
                     } else if (t < 0.60) {
-                      final double p = Curves.easeOutCubic
-                          .transform(((t - 0.23) / 0.37).clamp(0.0, 1.0));
+                      final double p = Curves.easeOutCubic.transform(
+                        ((t - 0.23) / 0.37).clamp(0.0, 1.0),
+                      );
                       dx = -offscreenX * (1.0 - p);
                       opacity = (p / 0.14).clamp(0.0, 1.0);
                     } else {
@@ -1872,8 +1997,7 @@ class _MainNavigatorState extends State<MainNavigator>
     bool isDeviceOffline, {
     double height = 62,
   }) {
-    final bool controlsDisabled =
-        isDeviceOffline && !_isWebDebugPreview;
+    final bool controlsDisabled = isDeviceOffline && !_isWebDebugPreview;
     final bool lockDisabled = isRelayOn || controlsDisabled;
     final bool seatDisabled = isRelayOn || controlsDisabled;
     final bool callDisabled = isRelayOn || controlsDisabled;
@@ -1896,8 +2020,7 @@ class _MainNavigatorState extends State<MainNavigator>
               isDisabled: lockDisabled,
               isActive: !isLocked,
               onTap: () {
-                if (!isRelayOn &&
-                    (!isDeviceOffline || _isWebDebugPreview)) {
+                if (!isRelayOn && (!isDeviceOffline || _isWebDebugPreview)) {
                   if (!_isWebDebugPreview) _vibrateInstan();
                   final newState = !isLocked;
                   if (!_isWebDebugPreview &&
@@ -1929,8 +2052,7 @@ class _MainNavigatorState extends State<MainNavigator>
               isDisabled: seatDisabled,
               isActive: isSeatActive,
               onTap: () {
-                if (!isRelayOn &&
-                    (!isDeviceOffline || _isWebDebugPreview)) {
+                if (!isRelayOn && (!isDeviceOffline || _isWebDebugPreview)) {
                   if (!_isWebDebugPreview) {
                     _vibrateInstan();
                     mqttService.publish('iot/seat', 'TRIGGER');
@@ -1954,12 +2076,10 @@ class _MainNavigatorState extends State<MainNavigator>
               isDisabled: callDisabled,
               isActive: false,
               onTap: () {
-                if (!isRelayOn &&
-                    (!isDeviceOffline || _isWebDebugPreview)) {
+                if (!isRelayOn && (!isDeviceOffline || _isWebDebugPreview)) {
                   if (!_isCallAnimating) {
                     if (!_isWebDebugPreview) _vibrateInstan();
-                    if (_isWebDebugPreview ||
-                        mqttService.triggerCallMode()) {
+                    if (_isWebDebugPreview || mqttService.triggerCallMode()) {
                       unawaited(_triggerCallAnimation());
                     }
                   }
@@ -1983,8 +2103,7 @@ class _MainNavigatorState extends State<MainNavigator>
               isDisabled: fuelDisabled,
               isActive: isFuelActive,
               onTap: () {
-                if (!isRelayOn &&
-                    (!isDeviceOffline || _isWebDebugPreview)) {
+                if (!isRelayOn && (!isDeviceOffline || _isWebDebugPreview)) {
                   if (!_isWebDebugPreview) {
                     _vibrateInstan();
                     mqttService.publish('iot/fuel', 'TRIGGER');
@@ -2008,15 +2127,11 @@ class _MainNavigatorState extends State<MainNavigator>
               isDisabled: powerDisabled,
               isActive: isRelayOn,
               onTap: () {
-                if (_isWebDebugPreview ||
-                    (!isLocked && !isDeviceOffline)) {
+                if (_isWebDebugPreview || (!isLocked && !isDeviceOffline)) {
                   if (!_isWebDebugPreview) _vibrateInstan();
                   final newState = !isRelayOn;
                   if (!_isWebDebugPreview) {
-                    mqttService.publish(
-                      'iot/power',
-                      newState ? 'ON' : 'OFF',
-                    );
+                    mqttService.publish('iot/power', newState ? 'ON' : 'OFF');
                   }
                   if (newState) {
                     _seatImageTimer?.cancel();
@@ -2102,116 +2217,6 @@ class _MainNavigatorState extends State<MainNavigator>
     );
   }
 
-  Future<Uint8List> _getVehicleMarkerBytes(String mode) async {
-    final cached = _markerImageCache[mode];
-    if (cached != null) return cached;
-
-    const double size = 112.0;
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, size, size));
-    const center = Offset(size / 2, size / 2);
-
-    // Outer concentric radar halo matching Control Unit accent
-    canvas.drawCircle(
-      center,
-      50,
-      Paint()..color = const Color(0xFF60A5FA).withValues(alpha: 0.16),
-    );
-    canvas.drawCircle(
-      center,
-      49,
-      Paint()
-        ..color = const Color(0xFF60A5FA).withValues(alpha: 0.45)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.0,
-    );
-    canvas.drawCircle(
-      center,
-      34,
-      Paint()..color = const Color(0xFF1B1D20).withValues(alpha: 0.96),
-    );
-    canvas.drawCircle(
-      center,
-      34,
-      Paint()
-        ..color = const Color(0xFF60A5FA)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.5,
-    );
-
-    if (mode == 'motor') {
-      try {
-        final data = await rootBundle.load('assets/images/on.png');
-        final codec = await ui.instantiateImageCodec(
-          data.buffer.asUint8List(),
-          targetWidth: 56,
-          targetHeight: 56,
-        );
-        final frame = await codec.getNextFrame();
-        canvas.drawImageRect(
-          frame.image,
-          Rect.fromLTWH(
-            0,
-            0,
-            frame.image.width.toDouble(),
-            frame.image.height.toDouble(),
-          ),
-          const Rect.fromLTWH(28, 28, 56, 56),
-          Paint()..filterQuality = FilterQuality.high,
-        );
-      } catch (_) {
-        // Fallback blue arrow if image decoding fails
-        _drawTeslaChevron(canvas, center);
-      }
-    } else if (mode == 'mobil') {
-      final carBody = RRect.fromRectAndRadius(
-        const Rect.fromLTWH(42, 30, 28, 52),
-        const Radius.circular(8),
-      );
-      canvas.drawRRect(
-        carBody,
-        Paint()..color = const Color(0xFF45484D),
-      );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          const Rect.fromLTWH(45, 42, 22, 26),
-          const Radius.circular(5),
-        ),
-        Paint()..color = const Color(0xFF161719),
-      );
-      canvas.drawLine(
-        const Offset(45, 32),
-        const Offset(67, 32),
-        Paint()
-          ..color = const Color(0xFF60A5FA)
-          ..strokeWidth = 3.0
-          ..strokeCap = StrokeCap.round,
-      );
-    } else {
-      _drawTeslaChevron(canvas, center);
-    }
-
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(size.toInt(), size.toInt());
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    final bytes = byteData!.buffer.asUint8List();
-    _markerImageCache[mode] = bytes;
-    return bytes;
-  }
-
-  void _drawTeslaChevron(Canvas canvas, Offset center) {
-    final chevron = Path()
-      ..moveTo(center.dx, center.dy - 22)
-      ..lineTo(center.dx + 18, center.dy + 16)
-      ..lineTo(center.dx, center.dy + 7)
-      ..lineTo(center.dx - 18, center.dy + 16)
-      ..close();
-    canvas.drawPath(
-      chevron,
-      Paint()..color = const Color(0xFF60A5FA),
-    );
-  }
-
   Future<Uint8List> _getDestPinBytes() async {
     if (_destPinBytes != null) return _destPinBytes!;
     const double size = 84.0;
@@ -2249,6 +2254,89 @@ class _MainNavigatorState extends State<MainNavigator>
     final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
     _destPinBytes = byteData!.buffer.asUint8List();
     return _destPinBytes!;
+  }
+
+  String _buildNavArrowGeoJson(latlong.LatLng position, double bearing) {
+    final latRad = position.latitude * math.pi / 180.0;
+    const metersPerDegreeLat = 111320.0;
+    final metersPerDegreeLng = math.max(1.0, 111320.0 * math.cos(latRad));
+    final bearingRad = bearing * math.pi / 180.0;
+
+    List<double> toLngLat(double rightMeters, double forwardMeters) {
+      final eastMeters =
+          forwardMeters * math.sin(bearingRad) +
+          rightMeters * math.cos(bearingRad);
+      final northMeters =
+          forwardMeters * math.cos(bearingRad) -
+          rightMeters * math.sin(bearingRad);
+      return [
+        position.longitude + eastMeters / metersPerDegreeLng,
+        position.latitude + northMeters / metersPerDegreeLat,
+      ];
+    }
+
+    final ring = [
+      toLngLat(0, 3.8),
+      toLngLat(2.35, -2.5),
+      toLngLat(0, -1.1),
+      toLngLat(-2.35, -2.5),
+      toLngLat(0, 3.8),
+    ];
+
+    return json.encode({
+      'type': 'FeatureCollection',
+      'features': [
+        {
+          'type': 'Feature',
+          'properties': {'role': 'arrow'},
+          'geometry': {
+            'type': 'Polygon',
+            'coordinates': [ring],
+          },
+        },
+      ],
+    });
+  }
+
+  Future<void> _syncNavArrow3D() async {
+    final map = _mapboxMap;
+    if (map == null) return;
+    final position = _currentPosition ?? _defaultEspTestPosition;
+
+    try {
+      if (!await map.style.styleSourceExists(_navArrowSourceId)) {
+        await map.style.addSource(
+          mapbox.GeoJsonSource(
+            id: _navArrowSourceId,
+            data: _buildNavArrowGeoJson(position, _currentHeadingDeg),
+          ),
+        );
+      } else {
+        await map.style.setStyleSourceProperty(
+          _navArrowSourceId,
+          'data',
+          _buildNavArrowGeoJson(position, _currentHeadingDeg),
+        );
+      }
+
+      if (!await map.style.styleLayerExists(_navArrowLayerId)) {
+        await map.style.addLayer(
+          mapbox.FillExtrusionLayer(
+            id: _navArrowLayerId,
+            sourceId: _navArrowSourceId,
+            slot: 'top',
+            fillExtrusionBase: 0.15,
+            fillExtrusionHeight: 3.0,
+            fillExtrusionColor: 0xFF60A5FA,
+            fillExtrusionOpacity: 0.98,
+            fillExtrusionEmissiveStrength: 1.0,
+            fillExtrusionVerticalGradient: true,
+          ),
+        );
+      }
+    } catch (_) {
+      // Ignore style setup races while Mapbox is loading.
+    }
   }
 
   Future<void> _configureNativeMapboxFeatures() async {
@@ -2296,76 +2384,51 @@ class _MainNavigatorState extends State<MainNavigator>
         ),
       );
       await map.scaleBar.updateSettings(
-        mapbox.ScaleBarSettings(
+        mapbox.ScaleBarSettings(enabled: false),
+      );
+      await map.logo.updateSettings(mapbox.LogoSettings(enabled: false));
+      await map.attribution.updateSettings(
+        mapbox.AttributionSettings(
           enabled: true,
           marginTop: 148.0,
-          marginLeft: 12.0,
+          marginRight: 12.0,
+          clickable: false,
         ),
       );
     } catch (_) {
       // Ignore ornament errors
     }
 
-    // 3. Built-in Mapbox Location Component (Puck + Course Bearing + Radar Pulse)
+    // 3. Satu panah navigasi 3D; location puck bawaan dimatikan agar tidak dobel.
     try {
-      final vehicleBytes = await _getVehicleMarkerBytes(_vehicleMarkerMode);
       await map.location.updateSettings(
-        mapbox.LocationComponentSettings(
-          enabled: true,
-          pulsingEnabled: true,
-          pulsingColor: 0xFF60A5FA,
-          puckBearingEnabled: true,
-          puckBearing: mapbox.PuckBearing.COURSE,
-          locationPuck: mapbox.LocationPuck(
-            locationPuck2D: _vehicleMarkerMode == 'tesla'
-                ? mapbox.DefaultLocationPuck2D()
-                : mapbox.DefaultLocationPuck2D(
-                    topImage: vehicleBytes,
-                  ),
-          ),
-        ),
+        mapbox.LocationComponentSettings(enabled: false),
       );
-    } catch (_) {
-      // Ignore location puck permission issues before location grant
-    }
+    } catch (_) {}
+    await _syncNavArrow3D();
   }
 
   Future<void> _syncMapboxAnnotations(MQTTService mqttService) async {
     final map = _mapboxMap;
     if (map == null) return;
 
-    // Keep native LocationPuck image synced with active marker mode (Mapbox built-in arrow / Motor / Mobil)
-    final vehicleBytes = await _getVehicleMarkerBytes(_vehicleMarkerMode);
+    // Sinkronkan satu panah navigasi 3D dengan posisi dan heading GPS.
     try {
       await map.location.updateSettings(
-        mapbox.LocationComponentSettings(
-          enabled: true,
-          pulsingEnabled: true,
-          pulsingColor: 0xFF60A5FA,
-          puckBearingEnabled: true,
-          puckBearing: mapbox.PuckBearing.COURSE,
-          locationPuck: mapbox.LocationPuck(
-            locationPuck2D: _vehicleMarkerMode == 'tesla'
-                ? mapbox.DefaultLocationPuck2D()
-                : mapbox.DefaultLocationPuck2D(
-                    topImage: vehicleBytes,
-                  ),
-          ),
-        ),
+        mapbox.LocationComponentSettings(enabled: false),
       );
     } catch (_) {}
+    await _syncNavArrow3D();
 
     // Slot-aware GeoJSON route layer under Mapbox Standard 3D lighting
-    final List<List<double>> coords = (isRouteActive && _osmRoutePoints.length >= 2)
+    final List<List<double>> coords =
+        (isRouteActive && _osmRoutePoints.length >= 2)
         ? _osmRoutePoints.map((p) => [p.longitude, p.latitude]).toList()
         : <List<double>>[];
     final String routeGeoJson = jsonEncode({
       'type': 'Feature',
       'properties': <String, dynamic>{},
-      'geometry': {
-        'type': 'LineString',
-        'coordinates': coords,
-      },
+      'geometry': {'type': 'LineString', 'coordinates': coords},
     });
 
     try {
@@ -2422,24 +2485,9 @@ class _MainNavigatorState extends State<MainNavigator>
       // Ignore if style hasn't finished initial loading
     }
 
-    _mapboxPointManager ??=
-        await map.annotations.createPointAnnotationManager();
+    _mapboxPointManager ??= await map.annotations
+        .createPointAnnotationManager();
     await _mapboxPointManager!.deleteAll();
-
-    // Fallback vehicle marker only before live GPS fix arrives (otherwise native Mapbox LocationPuck draws it)
-    if (_currentPosition == null) {
-      final latlong.LatLng espPos = _effectiveEspPosition(mqttService);
-      await _mapboxPointManager!.create(
-        mapbox.PointAnnotationOptions(
-          geometry: mapbox.Point(
-            coordinates: mapbox.Position(espPos.longitude, espPos.latitude),
-          ),
-          image: vehicleBytes,
-          iconSize: 1.0,
-          iconRotate: _currentHeadingDeg,
-        ),
-      );
-    }
 
     if (_osmDestination != null) {
       final destBytes = await _getDestPinBytes();
@@ -2464,7 +2512,9 @@ class _MainNavigatorState extends State<MainNavigator>
   }
 
   String _formatEtaClock(double seconds) {
-    final eta = DateTime.now().add(Duration(seconds: math.max(60, seconds.round())));
+    final eta = DateTime.now().add(
+      Duration(seconds: math.max(60, seconds.round())),
+    );
     final hh = eta.hour.toString().padLeft(2, '0');
     final mm = eta.minute.toString().padLeft(2, '0');
     return '$hh:$mm';
@@ -2489,10 +2539,10 @@ class _MainNavigatorState extends State<MainNavigator>
             modifier: 'straight',
             distanceMeters: distanceMeters ?? 0.0,
           );
-    final _NavManeuverStep? nextStep =
-        _routeSteps.length > 1 ? _routeSteps[1] : null;
-    final int etaMinutes =
-        math.max(1, (_routeRemainingSeconds / 60.0).ceil());
+    final _NavManeuverStep? nextStep = _routeSteps.length > 1
+        ? _routeSteps[1]
+        : null;
+    final int etaMinutes = math.max(1, (_routeRemainingSeconds / 60.0).ceil());
 
     return Stack(
       children: [
@@ -2507,8 +2557,8 @@ class _MainNavigatorState extends State<MainNavigator>
                   fallbackCenter.latitude,
                 ),
               ),
-              zoom: 20.0,
-              pitch: 66.0,
+              zoom: _mapDefaultZoom,
+              pitch: _mapDefaultPitch,
               bearing: _currentHeadingDeg,
             ),
             onMapCreated: (mapboxMap) async {
@@ -2516,14 +2566,14 @@ class _MainNavigatorState extends State<MainNavigator>
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing) {
-                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 350));
+                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 180));
               }
             },
             onStyleLoadedListener: (_) async {
               await _configureNativeMapboxFeatures();
               unawaited(_syncMapboxAnnotations(mqttService));
               if (_isMapFollowing && _selectedNavIndex == 1) {
-                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 350));
+                unawaited(_followMapCameraTo(fallbackCenter, durationMs: 180));
               }
             },
             onScrollListener: (_) {
@@ -2593,9 +2643,8 @@ class _MainNavigatorState extends State<MainNavigator>
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF1D1F22).withValues(alpha: 0.95),
+                    color: const Color(0xFF1D1F22),
                     borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: const Color(0xFF2E3136)),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -2608,7 +2657,6 @@ class _MainNavigatorState extends State<MainNavigator>
                             decoration: BoxDecoration(
                               color: const Color(0xFF252729),
                               borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: const Color(0xFF32353B)),
                             ),
                             child: Icon(
                               primaryStep.icon,
@@ -2623,13 +2671,17 @@ class _MainNavigatorState extends State<MainNavigator>
                               children: [
                                 Text(
                                   isRouteActive
-                                      ? _formatRouteDist(primaryStep.distanceMeters)
+                                      ? _formatRouteDist(
+                                          primaryStep.distanceMeters,
+                                        )
                                       : distanceLabel,
                                   style: const TextStyle(
                                     color: Colors.white,
                                     fontSize: 18,
                                     fontWeight: FontWeight.w700,
-                                    fontFeatures: [FontFeature.tabularFigures()],
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
                                   ),
                                 ),
                                 Text(
@@ -2660,11 +2712,7 @@ class _MainNavigatorState extends State<MainNavigator>
                       const SizedBox(height: 8),
                       Container(
                         padding: const EdgeInsets.only(top: 6),
-                        decoration: const BoxDecoration(
-                          border: Border(
-                            top: BorderSide(color: Color(0xFF2B2D31)),
-                          ),
-                        ),
+                        decoration: const BoxDecoration(),
                         child: Row(
                           children: [
                             Expanded(
@@ -2719,24 +2767,9 @@ class _MainNavigatorState extends State<MainNavigator>
                                 horizontal: 10,
                                 vertical: 8,
                               ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(4),
-                                borderSide: const BorderSide(
-                                  color: Color(0xFF32353B),
-                                ),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(4),
-                                borderSide: const BorderSide(
-                                  color: Color(0xFF32353B),
-                                ),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(4),
-                                borderSide: const BorderSide(
-                                  color: Color(0xFF60A5FA),
-                                ),
-                              ),
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
                               suffixIcon: _isSearchingOsm
                                   ? const Padding(
                                       padding: EdgeInsets.all(10),
@@ -2771,18 +2804,15 @@ class _MainNavigatorState extends State<MainNavigator>
                     margin: const EdgeInsets.only(top: 6),
                     constraints: const BoxConstraints(maxHeight: 190),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF1D1F22).withValues(alpha: 0.98),
+                      color: const Color(0xFF1D1F22),
                       borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: const Color(0xFF2E3136)),
                     ),
                     child: ListView.separated(
                       shrinkWrap: true,
                       padding: EdgeInsets.zero,
                       itemCount: _osmSearchResults.length,
-                      separatorBuilder: (_, _) => const Divider(
-                        height: 1,
-                        color: Color(0xFF2A2C30),
-                      ),
+                      separatorBuilder: (_, _) =>
+                          const Divider(height: 1, color: Color(0xFF2A2C30)),
                       itemBuilder: (context, index) {
                         final item = _osmSearchResults[index];
                         final name =
@@ -2813,14 +2843,18 @@ class _MainNavigatorState extends State<MainNavigator>
                                 _isMapFollowing = true;
                                 _isSearchExpanded = false;
                                 _osmDestination = target;
-                                _osmDestinationName =
-                                    name.split(',').first.trim();
+                                _osmDestinationName = name
+                                    .split(',')
+                                    .first
+                                    .trim();
                                 _osmSearchResults = [];
                                 isRouteActive = true;
                               });
                               final origin = _currentPosition ?? fallbackCenter;
                               unawaited(_fetchOsmRoute(origin, target));
-                              unawaited(_followMapCameraTo(origin, durationMs: 600));
+                              unawaited(
+                                _followMapCameraTo(origin, durationMs: 180),
+                              );
                             }
                           },
                         );
@@ -2839,9 +2873,8 @@ class _MainNavigatorState extends State<MainNavigator>
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
-              color: const Color(0xFF1D1F22).withValues(alpha: 0.92),
+              color: const Color(0xFF1D1F22),
               borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: const Color(0xFF2E3136)),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -2871,21 +2904,12 @@ class _MainNavigatorState extends State<MainNavigator>
                     ),
                   ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '${_vehicleMarkerMode.toUpperCase()} · MAPBOX STD 3D',
-                  style: const TextStyle(
-                    color: Color(0xFF8C8F94),
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
               ],
             ),
           ),
         ),
 
-        // Mid-Right 3D Controls (Cycle Motor/Mobil/Tesla, Recenter 3D, Compass)
+        // Mid-Right 3D Controls (Recenter 3D, Compass)
         Positioned(
           right: 12,
           bottom: 102,
@@ -2893,42 +2917,33 @@ class _MainNavigatorState extends State<MainNavigator>
             mainAxisSize: MainAxisSize.min,
             children: [
               _buildMapActionBtn(
-                _vehicleMarkerMode == 'motor'
-                    ? Icons.two_wheeler_rounded
-                    : _vehicleMarkerMode == 'mobil'
-                        ? Icons.directions_car_rounded
-                        : Icons.navigation_rounded,
-                true,
+                Icons.my_location_rounded,
+                _isMapFollowing,
                 () {
-                  final next = switch (_vehicleMarkerMode) {
-                    'motor' => 'mobil',
-                    'mobil' => 'tesla',
-                    _ => 'motor',
-                  };
-                  setState(() => _vehicleMarkerMode = next);
-                  unawaited(_syncMapboxAnnotations(mqttService));
+                  setState(() => _isMapFollowing = true);
+                  final target = _currentPosition ?? espPosition;
+                  unawaited(_followMapCameraTo(target, durationMs: 180));
                 },
               ),
-              const SizedBox(height: 8),
-              _buildMapActionBtn(Icons.my_location_rounded, _isMapFollowing, () {
-                setState(() => _isMapFollowing = true);
-                final target = _currentPosition ?? espPosition;
-                unawaited(_followMapCameraTo(target, durationMs: 500));
-              }),
               const SizedBox(height: 8),
               _buildMapActionBtn(Icons.explore_rounded, isCompassActive, () {
                 setState(() => isCompassActive = true);
                 if (_mapboxMap != null) {
                   unawaited(
                     _mapboxMap!.flyTo(
-                      mapbox.CameraOptions(bearing: 0.0, pitch: 62.0),
+                      mapbox.CameraOptions(
+                        bearing: 0.0,
+                        zoom: _mapDefaultZoom,
+                        pitch: _mapDefaultPitch,
+                      ),
                       mapbox.MapAnimationOptions(duration: 500),
                     ),
                   );
                 }
                 Future.delayed(
                   const Duration(milliseconds: 220),
-                  () => mounted ? setState(() => isCompassActive = false) : null,
+                  () =>
+                      mounted ? setState(() => isCompassActive = false) : null,
                 );
               }),
             ],
@@ -2943,9 +2958,8 @@ class _MainNavigatorState extends State<MainNavigator>
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
-              color: const Color(0xFF1D1F22).withValues(alpha: 0.95),
+              color: const Color(0xFF1D1F22),
               borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: const Color(0xFF2E3136)),
             ),
             child: Row(
               children: [
@@ -3029,6 +3043,8 @@ class _MainNavigatorState extends State<MainNavigator>
                       if (!nextRoute) {
                         _osmRoutePoints = [];
                         _routeSteps = const [];
+                        _lastRouteRequestKey = null;
+                        _lastRouteRequestAt = null;
                       }
                     });
                     if (nextRoute) {
@@ -3046,9 +3062,6 @@ class _MainNavigatorState extends State<MainNavigator>
                     foregroundColor: isRouteActive
                         ? const Color(0xFF60A5FA)
                         : const Color(0xFF161719),
-                    side: isRouteActive
-                        ? const BorderSide(color: Color(0xFF3A3D42))
-                        : null,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 10,
@@ -3073,19 +3086,10 @@ class _MainNavigatorState extends State<MainNavigator>
     );
   }
 
-  Widget _buildMapActionBtn(
-    IconData icon,
-    bool active,
-    VoidCallback onTap,
-  ) {
+  Widget _buildMapActionBtn(IconData icon, bool active, VoidCallback onTap) {
     return Material(
-      color: const Color(0xFF1D1F22).withValues(alpha: 0.92),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(6),
-        side: BorderSide(
-          color: active ? const Color(0xFF60A5FA) : const Color(0xFF2E3136),
-        ),
-      ),
+      color: active ? const Color(0xFF252729) : const Color(0xFF1D1F22),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(6),
@@ -3135,10 +3139,7 @@ class _MainNavigatorState extends State<MainNavigator>
               isDeviceOffline ? 'OFFLINE' : 'ONLINE',
             ),
             _telemetryRow('Last Status Payload', mqttService.statusPower),
-            _telemetryRow(
-              'Lock Status',
-              mqttService.statusLock ?? 'UNKNOWN',
-            ),
+            _telemetryRow('Lock Status', mqttService.statusLock ?? 'UNKNOWN'),
             _telemetryRow('Call Status', mqttService.statusCall),
             _telemetryRow('Lock State', isLocked ? 'LOCKED' : 'UNLOCK'),
             _telemetryRow('Relay Power', isRelayOn ? 'ON' : 'OFF'),
@@ -3209,9 +3210,7 @@ class _MainNavigatorState extends State<MainNavigator>
       padding: EdgeInsets.only(bottom: bottomInset),
       decoration: const BoxDecoration(
         color: Color(0xFF161719),
-        border: Border(
-          top: BorderSide(color: Color(0xFF232527), width: 0.5),
-        ),
+        border: Border(top: BorderSide(color: Color(0xFF232527), width: 0.5)),
       ),
       child: SizedBox(
         height: 60,
@@ -3233,7 +3232,7 @@ class _MainNavigatorState extends State<MainNavigator>
                 setState(() => _selectedNavIndex = 1);
                 if (_isMapFollowing) {
                   final target = _currentPosition ?? _defaultEspTestPosition;
-                  unawaited(_followMapCameraTo(target, durationMs: 450));
+                  unawaited(_followMapCameraTo(target, durationMs: 180));
                 }
               },
               painter: _NavMapIconPainter(
@@ -3448,7 +3447,8 @@ class _NavManeuverStep {
     if (maneuverType == 'arrive') return Icons.flag_rounded;
     if (modifier.contains('left')) return Icons.turn_left_rounded;
     if (modifier.contains('right')) return Icons.turn_right_rounded;
-    if (maneuverType.contains('roundabout') || maneuverType.contains('rotary')) {
+    if (maneuverType.contains('roundabout') ||
+        maneuverType.contains('rotary')) {
       return Icons.roundabout_right_rounded;
     }
     return Icons.straight_rounded;
@@ -3476,10 +3476,7 @@ class _BottomNavItem extends StatelessWidget {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              CustomPaint(
-                size: const Size(24, 22),
-                painter: painter,
-              ),
+              CustomPaint(size: const Size(24, 22), painter: painter),
               const SizedBox(height: 6),
               AnimatedContainer(
                 duration: const Duration(milliseconds: 180),
@@ -3680,7 +3677,8 @@ class _PowerOnOffIconPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _PowerOnOffIconPainter old) => old.color != color;
+  bool shouldRepaint(covariant _PowerOnOffIconPainter old) =>
+      old.color != color;
 }
 
 class _ProcessorChipIconPainter extends CustomPainter {
@@ -3729,8 +3727,6 @@ class _ProcessorChipIconPainter extends CustomPainter {
   bool shouldRepaint(covariant _ProcessorChipIconPainter old) =>
       old.color != color;
 }
-
-
 
 class _VehicleFinderIconPainter extends CustomPainter {
   _VehicleFinderIconPainter({required this.color});
@@ -3868,7 +3864,8 @@ class _NavProfileIconPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _NavProfileIconPainter old) => old.color != color;
+  bool shouldRepaint(covariant _NavProfileIconPainter old) =>
+      old.color != color;
 }
 
 class _ElectricSuvVectorPainter extends CustomPainter {
@@ -3927,8 +3924,8 @@ class _ElectricSuvVectorPainter extends CustomPainter {
     final Color lightColor = alarmActive
         ? const Color(0xFFFF7675)
         : headlightsOn
-            ? const Color(0xFF93C5FD)
-            : const Color(0xFFE5E7EB);
+        ? const Color(0xFF93C5FD)
+        : const Color(0xFFE5E7EB);
     canvas.drawLine(
       Offset(size.width * 0.25, size.height * 0.45),
       Offset(size.width * 0.37, size.height * 0.43),
@@ -3966,10 +3963,7 @@ class _ElectricSuvVectorPainter extends CustomPainter {
 }
 
 class _MiniSignalBarsPainter extends CustomPainter {
-  _MiniSignalBarsPainter({
-    required this.active,
-    required this.activeColor,
-  });
+  _MiniSignalBarsPainter({required this.active, required this.activeColor});
 
   final bool active;
   final Color activeColor;
@@ -3982,9 +3976,7 @@ class _MiniSignalBarsPainter extends CustomPainter {
     final double barWidth = size.width / 4.2;
 
     for (int i = 0; i < 3; i++) {
-      paint.color = (active || i == 0)
-          ? barColor
-          : const Color(0xFF4B5563);
+      paint.color = (active || i == 0) ? barColor : const Color(0xFF4B5563);
       final double h = size.height * heights[i];
       final double x = i * (barWidth + 1.4);
       canvas.drawRRect(
@@ -4142,4 +4134,3 @@ class _SpeedometerArcPainter extends CustomPainter {
   bool shouldRepaint(covariant _SpeedometerArcPainter old) =>
       old.progress != progress || old.center != center || old.radius != radius;
 }
-
